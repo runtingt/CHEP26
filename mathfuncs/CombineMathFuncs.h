@@ -76,8 +76,8 @@ inline void fastVerticalInterpHistPdf2D2(int nBinsX, int nBinsY, int nCoefs, dou
       for (int iBinY = 0; iBinY < nBinsY; ++iBinY) {
          int iBin = iBinY + nBinsY * iBinX;
          for (int iCoef = 0; iCoef < nCoefs; ++iCoef) {
-            double const *sum = morphsSum + iCoef * nBinsY;
-            double const *diff = morphsDiff + iCoef * nBinsY;
+            double const *sum = morphsSum + iCoef * nBins;
+            double const *diff = morphsDiff + iCoef * nBins;
             double x = coefs[iCoef];
             double a = 0.5 * x;
             double b = smoothStepFunc(x, smoothRegion);

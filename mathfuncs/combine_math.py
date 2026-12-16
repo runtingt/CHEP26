@@ -82,8 +82,8 @@ def fastVerticalInterpHistPdf2D2(
         for iBinY in range(nBinsY):
             iBin: Int = iBinY + nBinsY * iBinX
             for iCoef in range(nCoefs):
-                sum: ConstPtr = offset(morphsSum, iCoef * nBinsY)
-                diff: ConstPtr = offset(morphsDiff, iCoef * nBinsY)
+                sum: ConstPtr = offset(morphsSum, iCoef * nBins)
+                diff: ConstPtr = offset(morphsDiff, iCoef * nBins)
                 x: Double = coefs[iCoef]
                 a: Double = 0.5 * x
                 b: Double = smoothStepFunc(x, smoothRegion)
