@@ -183,7 +183,7 @@ def fastVerticalInterpHistPdf2D2(rng, n):
     for _ in range(n):
         nx, ny, nc, sr = int(rng.integers(1, 7)), int(rng.integers(1, 7)), int(rng.integers(0, 6)), smooth_region(rng)
         nb = nx * ny
-        coefs, sums, diffs = morphs(rng, sr, (nc, nc * nb))  # read up to (nc - 1) * ny + nb
+        coefs, sums, diffs = morphs(rng, sr, (nc, nc * nb))  # nc blocks of nb
         cases.append((nx, ny, nc, coefs, *template(rng, nb), sums, diffs, sr, np.zeros(nb)))
     return cases
 
@@ -348,14 +348,31 @@ def root():
     return ROOT
 
 
-@functools.cache
-def cxx_results(ROOT, tag, name):
+def cxx_function(ROOT, tag, name):
     scope = ROOT
     for part in NAMESPACES[tag].split("::"):
         scope = getattr(scope, part)
-    function, params = getattr(scope, name), SIGNATURES[name][0]
+    return getattr(scope, name)
+
+
+@functools.cache
+def cxx_results(ROOT, tag, name):
+    function, params = cxx_function(ROOT, tag, name), SIGNATURES[name][0]
     with np.errstate(all="ignore"):
         return [call(function, cxx_args(case, params, ROOT), is_void(name)) for case in cases_of(name)]
+
+
+def same_as_original(name, case):
+    """Whether the generated function computes the original's result: fastVerticalInterpHistPdf2D2 reads the morphs
+    of coefficient iCoef at iCoef * nBinsX * nBinsY, the original at iCoef * nBinsY."""
+    return name != "fastVerticalInterpHistPdf2D2" or case[2] < 2 or case[0] == 1
+
+
+def at_original_offset(case):
+    """fastVerticalInterpHistPdf2D2 arguments with block iCoef of the morphs taken from iCoef * nBinsY."""
+    nx, ny, nc, coefs, nominal, width, sums, diffs, sr, out = case
+    sums, diffs = (arr(np.concatenate([a[k * ny : k * ny + nx * ny] for k in range(nc)])) for a in (sums, diffs))
+    return nx, ny, nc, coefs, nominal, width, sums, diffs, sr, out
 
 
 def bitwise_equal(a, b):
@@ -430,10 +447,14 @@ def test_t1_python_vs_generated(root, name):
 
 @pytest.mark.parametrize("name", list(SIGNATURES))
 def test_t2_generated_vs_original(root, name):
-    a = np.concatenate(cxx_results(root, "orig", name))
-    b = np.concatenate(cxx_results(root, "gen", name))
-    REPORT.setdefault(name, {})["T2 cases"] = len(cases_of(name))
+    orig, gen = cxx_results(root, "orig", name), cxx_results(root, "gen", name)
+    same = [same_as_original(name, case) for case in cases_of(name)]
+    a, b = (np.concatenate([r for r, s in zip(results, same) if s]) for results in (orig, gen))
+    REPORT.setdefault(name, {})["T2 cases"] = sum(same)
     assert bitwise_equal(a, b), f"max |diff| {max_abs_diff(a, b)}"
+    # the other cases: the original equals the generated function fed the morphs from iCoef * nBinsY
+    function, other = cxx_function(root, "gen", name), [i for i, s in enumerate(same) if not s]
+    assert all(bitwise_equal(orig[i], call(function, at_original_offset(cases_of(name)[i]), True)) for i in other)
 
 
 # ---- T3: Clad gradients ----
@@ -533,7 +554,7 @@ def test_t3_clad_gradients(clad, name):
                 grad(*args)
                 values.append(np.concatenate(grads))
             results[tag] = values
-    same = [not clad_2_3(clad, name, case) for case in cases_of(name)]
+    same = [same_as_original(name, case) and not clad_2_3(clad, name, case) for case in cases_of(name)]
     a, b = (np.concatenate([v for v, s in zip(results[tag], same) if s]) for tag in ("orig", "gen"))
     REPORT.setdefault(name, {})["T3 cases"] = sum(same)
     assert bitwise_equal(a, b), f"max |diff| {max_abs_diff(a, b)}"
@@ -597,7 +618,7 @@ def test_t3_clad_vs_finite_differences(clad, name):
     assert t3_declared(clad, "gen", name), f"Clad gradient of gen {name} does not compile"
     wrapped = is_void(name) or SIGNATURES[name][1] in py2cpp.INTS
     params = wrapper_params(name) if wrapped else SIGNATURES[name][0]
-    function = getattr(clad, f"chep26t3_gen_w_{name}") if wrapped else getattr(getattr(clad, NAMESPACES["gen"]), name)
+    function = getattr(clad, f"chep26t3_gen_w_{name}") if wrapped else cxx_function(clad, "gen", name)
     grad, rng, rows = getattr(clad, f"chep26t3_gen_grad_{name}"), np.random.default_rng(7), []
     with np.errstate(all="ignore"):
         for case in cases_of(name)[:FD_CASES]:
@@ -617,6 +638,68 @@ def test_t3_clad_vs_finite_differences(clad, name):
     REPORT.setdefault(name, {})["FD compared"] = f"{compared.sum()}/{g.size}"
     assert compared.any()
     assert not wrong.any(), f"{wrong.sum()} of {compared.sum()} components differ from the finite differences"
+
+
+# ---- fastVerticalInterpHistPdf2D2 against combine's class ----
+
+CLASS_TOL = 1e-14  # relative difference to FastVerticalInterpHistPdf2D2::evaluate()
+CLASS_POINTS = [(0.0, 0.0), (0.3, -0.2), (1.0, 0.0), (0.0, -1.0), (-1.5, 0.8), (0.7, -0.9), (2.0, 0.4)]
+
+
+def class_pdf(ROOT, nx, ny, rng):
+    """Conditional FastVerticalInterpHistPdf2D2 on x (nx bins) and y (ny bins), from TH2 templates: nominal, then
+    up and down of two shape nuisances. Returns the pdf and the objects it refers to."""
+    tag = f"{nx}x{ny}"
+    x, y = ROOT.RooRealVar(f"x_{tag}", "", 0.0, 1.0), ROOT.RooRealVar(f"y_{tag}", "", -1.0, 2.0)
+    x.setBins(nx)
+    y.setBins(ny)
+    thetas = [ROOT.RooRealVar(f"theta{k}_{tag}", "", 0.0, -5.0, 5.0) for k in range(2)]
+    nominal = rng.uniform(0.5, 2.0, (nx, ny))
+    contents = [nominal] + [nominal * rng.uniform(0.8, 1.25, (nx, ny)) for _ in range(2 * len(thetas))]
+    hists, templates, coefs = [], ROOT.TList(), ROOT.RooArgList()
+    for k, values in enumerate(contents):
+        hists.append(ROOT.TH2D(f"h{k}_{tag}", "", nx, 0.0, 1.0, ny, -1.0, 2.0))
+        hists[-1].SetDirectory(0)
+        for ix, iy in np.ndindex(nx, ny):
+            hists[-1].SetBinContent(ix + 1, iy + 1, values[ix, iy])
+        templates.Add(hists[-1])
+    for theta in thetas:
+        coefs.add(theta)
+    pdf = ROOT.FastVerticalInterpHistPdf2D2(f"pdf_{tag}", "", x, y, True, templates, coefs, 1.0, 1)
+    return pdf, (x, y, thetas, hists)
+
+
+def codegen_arguments(pdf):
+    """nominal, binWidth, morphsSum, morphsDiff as CombineCodegenImpl.cxx fills them after the README's sed."""
+    cache, morphs = pdf.cacheNominal(), pdf.morphs()
+    nb = cache.binX() * cache.binY()
+    nominal, width = arr([cache.GetBinContent(i) for i in range(nb)]), arr([cache.GetWidth(i) for i in range(nb)])
+    sums = arr([morphs[j].sum[i] for j in range(morphs.size()) for i in range(nb)])
+    diffs = arr([morphs[j].diff[i] for j in range(morphs.size()) for i in range(nb)])
+    return nominal, width, sums, diffs
+
+
+@pytest.mark.parametrize(("nx", "ny"), [(3, 3), (2, 5)])
+def test_fastVerticalInterpHistPdf2D2_vs_class(root, nx, ny):
+    pdf, (x, y, thetas, _) = class_pdf(root, nx, ny, np.random.default_rng([nx, ny]))
+    args = codegen_arguments(pdf)
+    worst = {"gen": 0.0, "orig": 0.0}
+    for point in CLASS_POINTS:
+        for theta, value in zip(thetas, point):
+            theta.setVal(value)
+        expected = np.zeros(nx * ny)
+        for ix, iy in np.ndindex(nx, ny):
+            x.setVal(x.getBinning().binCenter(ix))
+            y.setVal(y.getBinning().binCenter(iy))
+            expected[iy + ny * ix] = pdf.getVal()  # the caller reads out[binIdxY + nBinsY * binIdxX]
+        for tag in ("gen", "orig"):
+            out, function = np.zeros(nx * ny), cxx_function(root, tag, "fastVerticalInterpHistPdf2D2")
+            function(nx, ny, len(thetas), arr(point), *args, pdf.smoothRegion(), out)
+            worst[tag] = max(worst[tag], float(np.max(np.abs(out - expected) / np.abs(expected))))
+    message = "%d x %d bins, max relative difference to the class: generated %.3g, original %.3g"
+    log.info(message, nx, ny, worst["gen"], worst["orig"])
+    assert worst["gen"] < CLASS_TOL
+    assert worst["orig"] > 1e-3, "the original reads the morphs of coefficient iCoef at iCoef * nBinsY"
 
 
 # ---- T4 and the other checks ----
